@@ -1654,9 +1654,17 @@ mod host {
                 continue;
             }
             // address() reuses the calibration buffer. Keep one tracker per physical pad.
-            let tracker = match pad {
-                Sony::DualSense => gyro::Tracker::from_env(&reports.feature),
-                Sony::DualShock4 => None,
+            // Over DualShock 4 Bluetooth, feature 0x02 switches to 0x11 reports while
+            // feature 0x05 carries the calibration table (`SDL_hidapi_ps4.c:502-510`).
+            let tracker = if pad == Sony::DualShock4 && bluetooth {
+                let mut bt_cal = vec![0u8; reports.feature.len()];
+                if feature(handle, 0x05, &mut bt_cal) {
+                    gyro::Tracker::from_env(pad, &bt_cal, true, dongle)
+                } else {
+                    gyro::Tracker::from_env(pad, &reports.feature, true, dongle)
+                }
+            } else {
+                gyro::Tracker::from_env(pad, &reports.feature, bluetooth, dongle)
             };
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -1756,7 +1764,12 @@ mod host {
             if native {
                 gyro.use_native_look();
             }
-            tracing::info!(native, bluetooth, "DualSense gyro: physical L2, native camera when available");
+            tracing::info!(
+                pad = kind.name(),
+                native,
+                bluetooth,
+                "PlayStation gyro enabled (L2 hold on foot/passenger, R3 toggle while driving by default)"
+            );
         }
         // Sets the state (and optional touchpad pulse update), returning the
         // motor speeds the title wants.
@@ -1909,9 +1922,16 @@ mod host {
                 Some(None)
             } else {
                 parse(kind, report, bluetooth).map(|mut state| {
-                    // Read L2 before merging other pads, keyboard or mouse bindings.
+                    // Read L2 and R3 before merging other pads, keyboard or mouse bindings.
                     if let Some(tracker) = tracker.as_mut() {
-                        motion = tracker.sample(report, bluetooth, state.left_trigger, Instant::now());
+                        motion = tracker.sample_sony(
+                            kind,
+                            report,
+                            bluetooth,
+                            state.left_trigger,
+                            state.buttons,
+                            Instant::now(),
+                        );
                     }
                     if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
                         let packets =

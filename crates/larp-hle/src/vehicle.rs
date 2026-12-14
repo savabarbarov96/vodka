@@ -62,7 +62,9 @@ const PED_COMP_MAP: usize = 0x0abb_eed8;
 const PED_COMP_POOLS: usize = 0x0abb_eee8;
 const PED_COMP_VEH_ALT: usize = 0x46;
 const PED_COMP_VEHICLE: usize = 0x47;
+const PED_COMP_WEAPON_EQUIP: usize = 0x19;
 const PED_IN_VEHICLE_BIT: u32 = 0x20;
+const WEAPON_UNARMED: u32 = 0xa271_9263;
 const PED_POOL: usize = 0x0abb_6918;
 const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
 const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
@@ -130,6 +132,7 @@ pub enum Seat {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static GYRO_WORLD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
@@ -227,20 +230,38 @@ pub fn set_keyboard_driving(on: bool) {
 }
 
 /// Installs vehicle seat + auto-center support when MnK (`bindings.ini`) is on
-/// and the image is build 1.0.2.1 (`blake3_hex`). Call before the title runs.
+/// or stores `BASE` for read-only seat detection when gyro is enabled, on build
+/// 1.0.2.1 (`blake3_hex`). Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(cfg) = crate::modules::gameinput::mnk::vehicle_settings() else {
-        return;
-    };
-    if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and auto-center stay off"
-        );
+    let cfg = crate::modules::gameinput::mnk::vehicle_settings();
+    let gyro = crate::modules::gameinput::gyro_enabled();
+    if cfg.is_none() && !gyro {
         return;
     }
-    // Always record `BASE` and install the auto-center hook when `bindings.ini` is
-    // active so `KeyboardDriving` and `VehicleAutoCenter` toggle 100% live in F10.
+    if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        if cfg.is_some() {
+            tracing::warn!(
+                "vehicle controls: not for this build, keyboard driving and auto-center stay off"
+            );
+        }
+        if gyro
+            && matches!(
+                std::env::var("LARP_DS_GYRO_ACTIVATION").ok().as_deref(),
+                Some("weapon" | "l2_or_weapon")
+            )
+        {
+            tracing::warn!(
+                "gyro: weapon-held detection requires build 1.0.2.1; falling back to L2 hold"
+            );
+        }
+        return;
+    }
+    // Always record `BASE` so `seat()` / `in_driving_seat_for_gyro()` works cleanly even when M&K is off.
     BASE.store(base, Ordering::Release);
+    GYRO_WORLD_ACTIVE.store(gyro, Ordering::Release);
+    let Some(cfg) = cfg else {
+        return;
+    };
     AUTO_CENTER_MODE.store(cfg.auto_center as u8, Ordering::Release);
     if cfg.keyboard_driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
@@ -439,6 +460,103 @@ pub fn seat() -> Seat {
     seat
 }
 
+#[inline]
+pub(crate) fn is_driving_seat_for_gyro(seat: Seat) -> bool {
+    matches!(seat, Seat::Driver | Seat::BoatDriver | Seat::AircraftPilot)
+}
+
+/// Whether the local player is in a driving/piloting seat (`Driver`,
+/// `BoatDriver`, or `AircraftPilot`; wheelchairs and passengers stay `Seat::Passenger`).
+pub(crate) fn in_driving_seat_for_gyro() -> bool {
+    is_driving_seat_for_gyro(seat())
+}
+
+/// Whether build-specific ECS inspection for held weapons is active.
+pub(crate) fn weapon_detection_ready_for_gyro() -> bool {
+    GYRO_WORLD_ACTIVE.load(Ordering::Acquire) && BASE.load(Ordering::Acquire) != 0
+}
+
+/// Whether pause menus, frontend UI, map, or weapon wheel currently block gameplay input.
+/// Returns `false` when title hooks are not installed so fallback builds remain usable.
+pub(crate) fn world_blocked_for_gyro() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    !in_play(base)
+        || crate::mouselook::menu_or_paused().is_some()
+        || crate::mouselook::radial_wheel_active()
+}
+
+/// Returns whether a physical held weapon slot pointer (`comp 0x19` `+0x90`/`+0x88`) holds
+/// a non-unarmed weapon (`hash != 0 && != WEAPON_UNARMED` and `CWeaponInfo + 0x351 & 0x80 == 0`).
+///
+/// # Safety
+/// Every dereference is pointer-checked with `ptr_ok` on the mapped 1.0.2.1 title image.
+unsafe fn slot_holds_weapon(slot: u64) -> bool {
+    if !ptr_ok(slot) {
+        return false;
+    }
+    // SAFETY: pointer-checked at every step (verified against 0x140CDAA80 / 0x140C1719C).
+    unsafe {
+        let obj = ((slot + 0x20) as *const u64).read_unaligned();
+        if !ptr_ok(obj) {
+            return false;
+        }
+        let item = ((obj + 0x28) as *const u64).read_unaligned();
+        if !ptr_ok(item) {
+            return false;
+        }
+        let hash = ((item + 0x20) as *const u32).read_unaligned();
+        if hash == 0 || hash == WEAPON_UNARMED {
+            return false;
+        }
+        let cwi = ((item + 0x10) as *const u64).read_unaligned();
+        let unarmed_flag = ptr_ok(cwi) && (((cwi + 0x351) as *const u8).read() & 0x80) != 0;
+        !unarmed_flag
+    }
+}
+
+/// Checks whether the local player ped physically holds a weapon in the
+/// active right-hand slot (`ped_comp(..., 0x19)` `+0x90`, matching `0x140CDAA40(ped, 0)`).
+/// Avoids `+0x88`, which callers also pass as the equipped/holstered slot reference.
+///
+/// # Safety
+/// `base` is the mapped image of build 1.0.2.1 (or matching synthetic test arena).
+unsafe fn holding_weapon_in(base: usize) -> bool {
+    if !in_play(base) {
+        return false;
+    }
+    // SAFETY: build 1.0.2.1 local player & ECS weapon equip component (`0x19`).
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return false;
+        }
+        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let Some((comp, elem_size)) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON_EQUIP)
+        else {
+            return false;
+        };
+        if elem_size < 0x98 {
+            return false;
+        }
+        let right = ((comp + 0x90) as *const u64).read_unaligned();
+        slot_holds_weapon(right)
+    }
+}
+
+/// Whether the local player physically holds a weapon in gameplay (`false` when unarmed or out of play).
+pub(crate) fn holding_weapon_for_gyro() -> bool {
+    static LAST: AtomicBool = AtomicBool::new(false);
+    let base = BASE.load(Ordering::Acquire);
+    let held = base != 0 && unsafe { holding_weapon_in(base) };
+    if LAST.swap(held, Ordering::Relaxed) != held {
+        tracing::debug!(held, "gyro weapon state changed");
+    }
+    held
+}
+
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
     if !ptr_ok(dir) {
         return false;
@@ -552,7 +670,7 @@ unsafe fn ecs_slot_ptr(
     unsafe { ecs_slot_with_size(ent_idx, stride, map, pools, comp_id) }.map(|(comp, _)| comp)
 }
 
-unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
+unsafe fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Option<(u64, u64)> {
     if (ped_handle & 0x003e_0000) != 0x0006_0000 {
         return None;
     }
@@ -561,7 +679,7 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
         let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
         let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
         let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
-        ecs_slot_ptr(
+        ecs_slot_with_size(
             (ped_handle & INVALID_HANDLE_IDX) as usize,
             stride,
             map,
@@ -569,6 +687,11 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
             comp_id,
         )
     }
+}
+
+unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
+    // SAFETY: forwarded to `ped_comp_with_size`.
+    unsafe { ped_comp_with_size(base, ped_handle, comp_id) }.map(|(comp, _)| comp)
 }
 
 unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
@@ -943,6 +1066,92 @@ mod tests {
             // Bitset word past component elem_size -> safely rejected without OOB read.
             pools[VEH_COMP_TAGS * 2 + 1] = VEH_TAGS_BITSET_OFF + 4;
             assert!(!veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
+        }
+    }
+
+    #[test]
+    fn gyro_driving_check_excludes_passengers_and_on_foot() {
+        assert!(is_driving_seat_for_gyro(Seat::Driver));
+        assert!(is_driving_seat_for_gyro(Seat::BoatDriver));
+        assert!(is_driving_seat_for_gyro(Seat::AircraftPilot));
+        assert!(!is_driving_seat_for_gyro(Seat::Passenger));
+        assert!(!is_driving_seat_for_gyro(Seat::None));
+    }
+
+    #[test]
+    fn holding_weapon_matches_comp_19_hand_layout_and_guards_unarmed() {
+        let mut arena = vec![0u8; (PED_COMP_POOLS + 16).max(LOCAL_PLAYER + 16)];
+        let base = arena.as_ptr() as usize;
+        let stride = 0x20usize;
+        let ent_idx = 2usize;
+        let slot_idx = 1u16;
+        let elem_size = 0xa0u64;
+
+        let mut comp_map = vec![0xffffu16; (ent_idx + 1) * stride];
+        comp_map[ent_idx * stride + PED_COMP_WEAPON_EQUIP] = slot_idx;
+
+        let mut pool_buf = vec![0u64; ((slot_idx as usize + 1) * elem_size as usize) / 8];
+        let mut pools = vec![0u64; stride * 2];
+        pools[PED_COMP_WEAPON_EQUIP * 2] = pool_buf.as_ptr() as u64;
+        pools[PED_COMP_WEAPON_EQUIP * 2 + 1] = elem_size;
+
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, PED_COMP_MAP, comp_map.as_ptr() as u64);
+        write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+
+        let mut player = vec![0u8; 0xb0];
+        let ped_handle = 0x0006_0000u32 | ent_idx as u32;
+        player[0x30] = ENTITY_TYPE_PED;
+        write_u32(&mut player, 0x9c, ped_handle);
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+
+        let mut cwi = vec![0u8; 0x360];
+        let mut item = vec![0u8; 0x30];
+        write_u64(&mut item, 0x10, cwi.as_ptr() as u64);
+        write_u32(&mut item, 0x20, 0x1b06_d571); // WEAPON_PISTOL
+        let mut obj = vec![0u8; 0x40];
+        write_u64(&mut obj, 0x28, item.as_ptr() as u64);
+        let mut hand_slot = vec![0u8; 0x30];
+        write_u64(&mut hand_slot, 0x20, obj.as_ptr() as u64);
+
+        let pool_bytes = unsafe {
+            std::slice::from_raw_parts_mut(pool_buf.as_mut_ptr().cast::<u8>(), pool_buf.len() * 8)
+        };
+        let comp_off = (slot_idx as usize) * (elem_size as usize);
+
+        unsafe {
+            // Empty hands -> false.
+            assert!(!holding_weapon_in(base));
+
+            // Right hand (+0x90) holding pistol -> true.
+            write_u64(pool_bytes, comp_off + 0x90, hand_slot.as_ptr() as u64);
+            assert!(holding_weapon_in(base));
+
+            // Paused -> false even with weapon held.
+            arena[USER_PAUSE] = 1;
+            assert!(!holding_weapon_in(base));
+            arena[USER_PAUSE] = 0;
+            assert!(holding_weapon_in(base));
+
+            // WEAPON_UNARMED hash -> false.
+            write_u32(&mut item, 0x20, WEAPON_UNARMED);
+            assert!(!holding_weapon_in(base));
+
+            // Non-unarmed hash with CWeaponInfo +0x351 bit 7 (IsUnarmed) set -> false.
+            write_u32(&mut item, 0x20, 0x1b06_d571);
+            cwi[0x351] = 0x80;
+            assert!(!holding_weapon_in(base));
+            cwi[0x351] = 0x00;
+
+            // Small elem_size < 0x98 -> safely rejected.
+            pools[PED_COMP_WEAPON_EQUIP * 2 + 1] = 0x90;
+            assert!(!holding_weapon_in(base));
+            pools[PED_COMP_WEAPON_EQUIP * 2 + 1] = elem_size;
+
+            // Holstered/secondary slot (+0x88) alone with +0x90 cleared -> stays false.
+            write_u64(pool_bytes, comp_off + 0x90, 0);
+            write_u64(pool_bytes, comp_off + 0x88, hand_slot.as_ptr() as u64);
+            assert!(!holding_weapon_in(base));
         }
     }
 }

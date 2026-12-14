@@ -26,7 +26,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -56,6 +56,9 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+const SDL_SENSOR_ACCEL: c_int = 1;
+const SDL_SENSOR_GYRO: c_int = 2;
+const SDL_EVENT_GAMEPAD_SENSOR_UPDATE: u32 = 0x659;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
@@ -127,8 +130,58 @@ fn ps_pads_to_hid() -> bool {
     )
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SdlGamepadSensorEvent {
+    r#type: u32,
+    reserved: u32,
+    timestamp: u64,
+    which: u32,
+    sensor: i32,
+    data: [f32; 3],
+    sensor_timestamp: u64,
+}
+
+#[repr(C)]
+union SdlEvent {
+    r#type: u32,
+    gsensor: SdlGamepadSensorEvent,
+    padding: [u8; 128],
+}
+
+const _: () = assert!(size_of::<SdlEvent>() == 128);
+
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
+type HasSensorFn = unsafe extern "C" fn(Gamepad, c_int) -> bool;
+type SetSensorEnabledFn = unsafe extern "C" fn(Gamepad, c_int, bool) -> bool;
+type PollEventFn = unsafe extern "C" fn(*mut SdlEvent) -> bool;
+
+struct SensorApi {
+    has_sensor: HasSensorFn,
+    set_sensor_enabled: SetSensorEnabledFn,
+    poll_event: PollEventFn,
+}
+
+static SDL_MOTION: LazyLock<Mutex<[Option<super::gyro::Motion>; PADS]>> =
+    LazyLock::new(|| Mutex::new([None; PADS]));
+
+pub(super) fn take_gyro() -> [f32; 2] {
+    let now = Instant::now();
+    let mut delta = [0.0; 2];
+    let mut active = false;
+    let mut slots = lock(&SDL_MOTION);
+    for slot in slots.iter_mut() {
+        if let Some(motion) = slot.as_mut() {
+            let angle = motion.drain(now);
+            if !active && (angle[0] != 0.0 || angle[1] != 0.0) {
+                delta = angle;
+                active = true;
+            }
+        }
+    }
+    delta
+}
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
 macro_rules! api {
@@ -175,7 +228,7 @@ api! {
 impl Api {
     /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, and its
     /// path.
-    fn load() -> Result<(Api, PathBuf), String> {
+    fn load() -> Result<(Api, Option<SensorApi>, PathBuf), String> {
         let folder = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
             Some(folder) => PathBuf::from(folder),
             None => std::env::current_exe()
@@ -200,7 +253,21 @@ impl Api {
             unsafe { GetProcAddress(module, name.as_ptr().cast()) }
                 .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
         })?;
-        Ok((api, path))
+        // SAFETY: optional SDL 3.2+ gamepad sensor exports.
+        let sensors = unsafe {
+            let has = GetProcAddress(module, c"SDL_GamepadHasSensor".as_ptr().cast());
+            let set = GetProcAddress(module, c"SDL_SetGamepadSensorEnabled".as_ptr().cast());
+            let poll = GetProcAddress(module, c"SDL_PollEvent".as_ptr().cast());
+            match (has, set, poll) {
+                (Some(h), Some(s), Some(p)) => Some(SensorApi {
+                    has_sensor: std::mem::transmute::<Export, HasSensorFn>(h),
+                    set_sensor_enabled: std::mem::transmute::<Export, SetSensorEnabledFn>(s),
+                    poll_event: std::mem::transmute::<Export, PollEventFn>(p),
+                }),
+                _ => None,
+            }
+        };
+        Ok((api, sensors, path))
     }
 
     /// SDL's message for the last error on this thread.
@@ -282,7 +349,11 @@ impl Source for Sdl {
             return None;
         };
         self.packets.read(slot, pad.changes, pad.down);
-        Some(pad.state)
+        let mut state = pad.state;
+        if let Some(motion) = lock(&SDL_MOTION)[slot] {
+            motion.blend(Instant::now(), &mut state.right_x, &mut state.right_y);
+        }
+        Some(state)
     }
 
     fn pad_is_playstation(&self, slot: usize) -> bool {
@@ -333,8 +404,8 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
 }
 
 /// SDL loaded, its hints set and its gamepads started.
-fn sdl() -> Result<(Api, String), String> {
-    let (api, path) = Api::load()?;
+fn sdl() -> Result<(Api, Option<SensorApi>, String), String> {
+    let (api, sensors, path) = Api::load()?;
     // SAFETY: SDL's functions, called on the one thread that calls SDL, with
     // terminated strings.
     unsafe {
@@ -354,9 +425,11 @@ fn sdl() -> Result<(Api, String), String> {
             (api.quit)();
             return Err(format!("SDL's gamepads did not start: {why}"));
         }
-        // Nothing reads SDL's events here: the state is read from the pads.
+        // Enable gamepad events only when gyro + sensor APIs are available so
+        // `SDL_EVENT_GAMEPAD_SENSOR_UPDATE` carries hardware sensor timestamps.
+        let want_sensor_events = sensors.is_some() && super::gyro::enabled_from_env();
         (api.set_joystick_events_enabled)(false);
-        (api.set_gamepad_events_enabled)(false);
+        (api.set_gamepad_events_enabled)(want_sensor_events);
     }
     // SAFETY: as above.
     let version = unsafe { (api.get_version)() };
@@ -367,7 +440,7 @@ fn sdl() -> Result<(Api, String), String> {
         version % 1000,
         path.display()
     );
-    Ok((api, what))
+    Ok((api, sensors, what))
 }
 
 /// A pad SDL opened, in a slot.
@@ -378,6 +451,8 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
+    gyro: Option<super::gyro::Tracker>,
+    last_accel: Option<[f32; 3]>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -441,6 +516,7 @@ impl Raw {
 /// What the thread keeps across ticks.
 struct Thread<'a> {
     api: Api,
+    sensors: Option<SensorApi>,
     shared: &'a Shared,
     pads: [Option<Pad>; PADS],
     /// Per slot, the changes of its state seen, a pad coming counting as
@@ -455,7 +531,7 @@ struct Thread<'a> {
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
 /// ticks for as long as the process runs.
 fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
-    let (api, what) = match sdl() {
+    let (api, sensors, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
             let _ = ready.send(Err(why));
@@ -464,6 +540,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     };
     let mut thread = Thread {
         api,
+        sensors,
         shared,
         pads: [const { None }; PADS],
         changes: [0; PADS],
@@ -510,6 +587,7 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            lock(&SDL_MOTION)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -533,6 +611,21 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             let is_playstation = is_playstation_name(&name);
+            let mut gyro = None;
+            if let Some(sensors) = &self.sensors
+                && let Some(mut tracker) = super::gyro::Tracker::sdl_from_env()
+                && unsafe { (sensors.has_sensor)(gamepad, SDL_SENSOR_GYRO) }
+                && unsafe { (sensors.set_sensor_enabled)(gamepad, SDL_SENSOR_GYRO, true) }
+            {
+                let native = crate::mouselook::gyro_installed();
+                if native {
+                    tracker.use_native_look();
+                }
+                let has_accel = unsafe { (sensors.has_sensor)(gamepad, SDL_SENSOR_ACCEL) }
+                    && unsafe { (sensors.set_sensor_enabled)(gamepad, SDL_SENSOR_ACCEL, true) };
+                tracing::info!(slot, native, has_accel, "SDL gyro enabled for {name}");
+                gyro = Some(tracker);
+            }
             tracing::info!(slot, is_playstation, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
@@ -541,6 +634,8 @@ impl Thread<'_> {
                 name,
                 raw,
                 rumble: None,
+                gyro,
+                last_accel: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -569,6 +664,42 @@ impl Thread<'_> {
                     changes: self.changes[slot],
                     is_playstation: is_playstation_name(&pad.name),
                 });
+            }
+        }
+        if let Some(sensors) = &self.sensors
+            && super::gyro::enabled_from_env()
+        {
+            let mut ev = SdlEvent { padding: [0; 128] };
+            let now = Instant::now();
+            // SAFETY: initialized 128-byte SDL_Event on SDL's owning thread.
+            while unsafe { (sensors.poll_event)(&mut ev) } {
+                if unsafe { ev.r#type } != SDL_EVENT_GAMEPAD_SENSOR_UPDATE {
+                    continue;
+                }
+                let gs = unsafe { ev.gsensor };
+                for (slot, pad) in self.pads.iter_mut().enumerate() {
+                    let Some(pad) = pad else { continue };
+                    if pad.id != gs.which {
+                        continue;
+                    }
+                    if gs.sensor == SDL_SENSOR_ACCEL {
+                        pad.last_accel = Some(gs.data);
+                    } else if gs.sensor == SDL_SENSOR_GYRO
+                        && let Some(tracker) = pad.gyro.as_mut()
+                    {
+                        let st = pad.raw.state();
+                        let motion = tracker.sample_sdl_ts(
+                            gs.data,
+                            pad.last_accel,
+                            gs.sensor_timestamp,
+                            st.left_trigger,
+                            st.buttons,
+                            now,
+                        );
+                        super::gyro::Motion::record(&mut lock(&SDL_MOTION)[slot], motion);
+                    }
+                    break;
+                }
             }
         }
         if changed.iter().any(Option::is_some) {

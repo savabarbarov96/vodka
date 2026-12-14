@@ -148,7 +148,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LATEWARP_PATH",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
+    "LARP_PRELOAD_",
+    "LARP_LOG_",
+    "LARP_FRAME_WARP",
+    "LARP_DS_GYRO",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -741,6 +746,10 @@ mod tests {
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
+            "LARP_DS_GYRO", "LARP_DS_GYRO_ACTIVATION", "LARP_DS_GYRO_DRIVING", "LARP_DS_GYRO_SPACE",
+            "LARP_DS_GYRO_X", "LARP_DS_GYRO_Y", "LARP_DS_GYRO_INVERT_Y",
+            "LARP_DS_GYRO_SMOOTHING", "LARP_DS_GYRO_TIGHTENING", "LARP_DS_GYRO_DEADZONE",
+            "LARP_DS_GYRO_ACCEL", "LARP_DS_GYRO_ACCEL_MIN", "LARP_DS_GYRO_ACCEL_MAX",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
